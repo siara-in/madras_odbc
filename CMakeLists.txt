@@ -51,6 +51,16 @@ if(NOT WIN32)
   target_link_libraries(madras_odbc PRIVATE ${ODBCINST_LIBRARY})
 endif()
 
+# PCRE2 (madras_sql's REGEXP_REPLACE); without it REGEXP_REPLACE reports an error
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+  pkg_check_modules(PCRE2 QUIET IMPORTED_TARGET libpcre2-8)
+endif()
+if(PCRE2_FOUND)
+  target_compile_definitions(madras_odbc PRIVATE MADRAS_HAVE_PCRE2)
+  target_link_libraries(madras_odbc PRIVATE PkgConfig::PCRE2)
+endif()
+
 target_compile_options(madras_odbc PRIVATE -O3)
 
 # Output name matches what odbcinst.ini.template / the README expect:

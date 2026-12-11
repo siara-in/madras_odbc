@@ -89,7 +89,7 @@ struct OdbcStmt {
     OdbcDiag diag;
 
     std::string sql_text;             // set by SQLPrepare or SQLExecDirect
-    sql::query_plan *prepared_plan = nullptr; // non-null after SQLPrepare
+    dv1sql::prepared_query *prepared_plan = nullptr; // non-null after SQLPrepare
     int param_count = 0;
     std::vector<BoundParam> bound_params;
 
