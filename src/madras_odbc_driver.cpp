@@ -160,6 +160,17 @@ static std::string ExtractDbq(const std::string &conn_str) {
 // "MMAP=0;" in the connection string (or the DSN's odbc.ini entry) reads the
 // whole .mdsi into memory (static_table_map::load) instead of mapping it;
 // default is mmap, falling back to load() if mapping fails.
+// TABLE=<name> of the connection string: the file's table name in place of
+// the one stored in it
+static std::string ExtractTable(const std::string &conn_str) {
+    std::string upper = conn_str;
+    for (auto &c : upper) c = (char) toupper((unsigned char) c);
+    size_t pos = upper.find("TABLE=");
+    if (pos == std::string::npos) return "";
+    size_t start = pos + 6, end = conn_str.find(';', start);
+    return conn_str.substr(start, end == std::string::npos ? std::string::npos : end - start);
+}
+
 static bool WantMmap(const std::string &conn_str) {
     std::string upper = conn_str;
     for (auto &c : upper) c = (char) toupper((unsigned char) c);
@@ -524,7 +535,10 @@ static SQLRETURN DoConnect(OdbcConn *conn, const std::string &conn_str,
         return SQL_ERROR;
     }
     conn->eng = std::unique_ptr<dv1sql::engine>(new dv1sql::engine());
-    conn->eng->init(&conn->file->groups);
+    if (!conn->eng->add_table(&conn->file->groups, ExtractTable(conn_str))) {
+        SetError(conn->diag, "08001", conn->eng->error());
+        return SQL_ERROR;
+    }
     // madras_sql logs "Using index: ..." to stderr for every indexed lookup;
     // a driver shouldn't write into its host application's stderr, so it's
     // off unless MADRAS_ODBC_LOG_INDEX=1
@@ -990,7 +1004,9 @@ static SQLRETURN DoTables(OdbcStmt *stmt) {
     stmt->result = dv1sql::query_result();
     stmt->result.ok = true;
     stmt->result.column_names = {"TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "TABLE_TYPE", "REMARKS"};
-    stmt->result.rows.push_back({"", "", "t", "TABLE", ""});
+    if (stmt->conn && stmt->conn->eng)
+        for (const std::string &table : stmt->conn->eng->table_names())
+            stmt->result.rows.push_back({sql::cell(), sql::cell(), table, "TABLE", sql::cell()});
     stmt->has_result = true;
     stmt->current_row = -1;
     return SQL_SUCCESS;
@@ -1010,10 +1026,12 @@ static SQLRETURN DoColumns(OdbcStmt *stmt) {
         // trie_data_source's own column metadata, exposed via a tiny
         // engine-side accessor -- see engine.hpp's column_count()/
         // column_name() additions.
-        uint32_t n = stmt->conn->eng->column_count();
-        for (uint32_t i = 0; i < n; i++) {
-            stmt->result.rows.push_back({"", "", "t", stmt->conn->eng->column_name(i),
-                                          std::to_string(SQL_VARCHAR), "VARCHAR", "1024", "2"});
+        for (const std::string &table : stmt->conn->eng->table_names()) {
+            const uint32_t count = stmt->conn->eng->column_count(table);
+            for (uint32_t i = 0; i < count; i++) {
+                stmt->result.rows.push_back({sql::cell(), sql::cell(), table, stmt->conn->eng->column_name(table, i),
+                                              std::to_string(SQL_VARCHAR), "VARCHAR", "1024", "2"});
+            }
         }
     }
     stmt->has_result = true;

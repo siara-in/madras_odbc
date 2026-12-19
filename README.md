@@ -59,7 +59,7 @@ Then connect and query:
 
 ```bash
 isql -v MyData
-SQL> SELECT COUNT(*) FROM t;
+SQL> SELECT COUNT(*) FROM hits;
 ```
 
 You can also skip DSN registration entirely and specify the driver and file path directly in a connection string:
