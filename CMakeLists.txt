@@ -71,6 +71,15 @@ set_target_properties(madras_odbc PROPERTIES
   PREFIX "lib"
 )
 
+# Tests: the driver through the driver manager, on small files made there
+if(NOT WIN32)
+  enable_testing()
+  add_executable(test_odbc tests/test_odbc.cpp)
+  target_include_directories(test_odbc PRIVATE ${MADRAS_INCLUDE_DIR} ${ODBC_INCLUDE_DIR})
+  target_link_libraries(test_odbc PRIVATE ${ODBC_LIBRARY} Threads::Threads)
+  add_test(NAME test_odbc COMMAND test_odbc $<TARGET_FILE:madras_odbc> ${CMAKE_CURRENT_BINARY_DIR}/test_files)
+endif()
+
 # --------------------------------------------------------------------
 # odbc_cli: the timing-aware command-line tool (plain C, not part of the
 # driver itself -- links against the system ODBC driver MANAGER, like any

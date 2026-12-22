@@ -416,6 +416,33 @@ static std::string StripTrailingSemicolon(const std::string &sql) {
     return sql.substr(0, end + 1);
 }
 
+// The statement run by run_query. It can open the file of another table a join
+// names, and a file that can't be read throws: an error, not an exception
+// into the C caller
+template <typename F>
+static SQLRETURN RunInto(OdbcStmt *stmt, F run_query) {
+    std::string failure;
+    try {
+        stmt->result = run_query();
+        failure = stmt->result.ok ? "" : stmt->result.error;
+    } catch (int errnum) {
+        failure = "Failed to read a table: errno " + std::to_string(errnum);
+    } catch (const std::exception &e) {
+        failure = std::string("Query failed: ") + e.what();
+    } catch (...) {
+        failure = "Query failed: unknown error";
+    }
+    stmt->has_result = true;
+    stmt->current_row = -1;
+    if (!failure.empty()) {
+        stmt->result = dv1sql::query_result();
+        SetError(stmt->diag, "42000", failure);
+        return SQL_ERROR;
+    }
+    ClearError(stmt->diag);
+    return SQL_SUCCESS;
+}
+
 extern "C" {
 
 // ---------------------------------------------------------------------
@@ -539,6 +566,7 @@ static SQLRETURN DoConnect(OdbcConn *conn, const std::string &conn_str,
         SetError(conn->diag, "08001", conn->eng->error());
         return SQL_ERROR;
     }
+    conn->eng->look_beside(path);  // the other tables of a join
     // madras_sql logs "Using index: ..." to stderr for every indexed lookup;
     // a driver shouldn't write into its host application's stderr, so it's
     // off unless MADRAS_ODBC_LOG_INDEX=1
@@ -617,6 +645,46 @@ SQLRETURN SQL_API SQLGetDiagRec(SQLSMALLINT type, SQLHANDLE handle, SQLSMALLINT 
     return SQL_SUCCESS;
 }
 
+// A field of the one diagnostic record (record 0: the header). unixODBC takes
+// a driver's errors only when it has this beside SQLGetDiagRec: without it
+// clients saw "no error reporting API found" for every error. false: no record
+static bool DiagField(SQLSMALLINT type, SQLHANDLE handle, SQLSMALLINT rec_number, SQLSMALLINT field,
+                      std::string &text, SQLINTEGER &number, bool &is_text) {
+    const OdbcDiag *diag = type == SQL_HANDLE_DBC ? &((OdbcConn *) handle)->diag
+                         : type == SQL_HANDLE_STMT ? &((OdbcStmt *) handle)->diag : nullptr;
+    const bool has_error = diag != nullptr && diag->has_error;
+    number = 0;
+    is_text = false;
+    if (rec_number == 0) {
+        if (field == SQL_DIAG_NUMBER) number = has_error ? 1 : 0;
+        return true;
+    }
+    if (rec_number != 1 || !has_error) return false;
+    if (field == SQL_DIAG_NATIVE) return true;
+    is_text = true;
+    if (field == SQL_DIAG_SQLSTATE) text = diag->sqlstate;
+    else if (field == SQL_DIAG_MESSAGE_TEXT) text = diag->message;
+    return true;  // the other text fields: empty
+}
+
+SQLRETURN SQL_API SQLGetDiagField(SQLSMALLINT type, SQLHANDLE handle, SQLSMALLINT rec_number, SQLSMALLINT field,
+                                   SQLPOINTER info, SQLSMALLINT buf_len, SQLSMALLINT *text_len) {
+    std::string text;
+    SQLINTEGER number;
+    bool is_text;
+    if (!DiagField(type, handle, rec_number, field, text, number, is_text)) return SQL_NO_DATA;
+    if (!is_text) {
+        if (info) *(SQLINTEGER *) info = number;
+        return SQL_SUCCESS;
+    }
+    if (text_len) *text_len = (SQLSMALLINT) text.size();
+    if (info == nullptr || buf_len <= 0) return SQL_SUCCESS;
+    const size_t count = std::min((size_t) buf_len - 1, text.size());
+    memcpy(info, text.data(), count);
+    ((char *) info)[count] = '\0';
+    return count < text.size() ? SQL_SUCCESS_WITH_INFO : SQL_SUCCESS;
+}
+
 // ---------------------------------------------------------------------
 // Execute (direct)
 // ---------------------------------------------------------------------
@@ -630,15 +698,7 @@ static SQLRETURN DoExecDirect(OdbcStmt *stmt, const std::string &sql) {
         return SQL_ERROR;
     }
     std::string sql_str = StripTrailingSemicolon(sql);
-    stmt->result = stmt->conn->eng->execute(sql_str);
-    stmt->has_result = true;
-    stmt->current_row = -1;
-    if (!stmt->result.ok) {
-        SetError(stmt->diag, "42000", stmt->result.error);
-        return SQL_ERROR;
-    }
-    ClearError(stmt->diag);
-    return SQL_SUCCESS;
+    return RunInto(stmt, [&]() { return stmt->conn->eng->execute(sql_str); });
 }
 
 SQLRETURN SQL_API SQLExecDirect(SQLHSTMT handle, SQLCHAR *sql, SQLINTEGER sql_len) {
@@ -861,15 +921,7 @@ SQLRETURN SQL_API SQLExecute(SQLHSTMT handle) {
     for (auto &p : stmt->bound_params) {
         params.push_back(p.app_buffer ? ParamToString(p) : "");
     }
-    stmt->result = stmt->conn->eng->execute_prepared(stmt->prepared_plan, params);
-    stmt->has_result = true;
-    stmt->current_row = -1;
-    if (!stmt->result.ok) {
-        SetError(stmt->diag, "42000", stmt->result.error);
-        return SQL_ERROR;
-    }
-    ClearError(stmt->diag);
-    return SQL_SUCCESS;
+    return RunInto(stmt, [&]() { return stmt->conn->eng->execute_prepared(stmt->prepared_plan, params); });
 }
 
 // ---------------------------------------------------------------------
@@ -1142,6 +1194,23 @@ SQLRETURN SQL_API SQLGetDiagRecW(SQLSMALLINT type, SQLHANDLE handle, SQLSMALLINT
     if (native_error) *native_error = 0;
     Utf8ToUtf16Buffer(diag->message, message, buf_len_chars, text_len_chars);
     return SQL_SUCCESS;
+}
+
+// lengths in bytes, unlike SQLGetDiagRecW
+SQLRETURN SQL_API SQLGetDiagFieldW(SQLSMALLINT type, SQLHANDLE handle, SQLSMALLINT rec_number, SQLSMALLINT field,
+                                    SQLPOINTER info, SQLSMALLINT buf_len, SQLSMALLINT *text_len) {
+    std::string text;
+    SQLINTEGER number;
+    bool is_text;
+    if (!DiagField(type, handle, rec_number, field, text, number, is_text)) return SQL_NO_DATA;
+    if (!is_text) {
+        if (info) *(SQLINTEGER *) info = number;
+        return SQL_SUCCESS;
+    }
+    SQLSMALLINT chars = 0;
+    const SQLRETURN result = Utf8ToUtf16Buffer(text, (SQLWCHAR *) info, (SQLSMALLINT) (buf_len / (SQLSMALLINT) sizeof(SQLWCHAR)), &chars);
+    if (text_len) *text_len = (SQLSMALLINT) (chars * (SQLSMALLINT) sizeof(SQLWCHAR));
+    return result;
 }
 
 SQLRETURN SQL_API SQLGetInfoW(SQLHDBC handle, SQLUSMALLINT info_type, SQLPOINTER value,

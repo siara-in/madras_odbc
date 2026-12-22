@@ -27,6 +27,8 @@ To build against a different checkout of either dependency instead of the submod
 
 Produces `build/libmadras_odbc.so` (Linux), `.dylib` (macOS), or `madras_odbc.dll` (Windows).
 
+`ctest --test-dir build` runs the tests.
+
 ### Linux / macOS setup (unixODBC)
 
 ```bash
@@ -66,6 +68,12 @@ You can also skip DSN registration entirely and specify the driver and file path
 
 ```
 DRIVER={Madras};DBQ=/path/to/your/file.mdsi;
+```
+
+A query can join the file's table to others: a table it names is opened from `<name>.mdsi` in the same folder.
+
+```sql
+SELECT i.kind, COUNT(*) FROM sales s JOIN items i ON s.item = i.item GROUP BY i.kind;
 ```
 
 The file is memory-mapped by default. Add `MMAP=0;` (or `MMAP=0` in the DSN entry) to read it fully into memory instead.
